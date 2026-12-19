@@ -34,6 +34,10 @@ test("login limiter", () => {
   assert.ok(!l.blocked("5.6.7.8"));
   l.reset("1.2.3.4");
   assert.ok(!l.blocked("1.2.3.4"));
+  // Spreading guesses over made-up addresses still hits the overall cap.
+  const spread = new LoginLimiter();
+  for (let i = 0; i < 100; i++) spread.fail(`10.0.${i >> 8}.${i & 255}`);
+  assert.ok(spread.blocked("203.0.113.9"));
 });
 
 test("a repeated error is logged once", async () => {

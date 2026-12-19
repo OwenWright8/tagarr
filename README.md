@@ -253,6 +253,7 @@ Everything is configured in the web UI. The compose file only takes these, all o
 | `APP_PORT` | The port published on the host when using this repo's `docker-compose.yml` (default `8686`). With the quickstart file, change the left-hand `8686` instead. |
 | `TZ` | Time zone for log timestamps. |
 | `UPDATE_CHECK` | `off` stops the server checking GitHub for new releases, and hides the update reminder (default `on`). |
+| `TRUST_PROXY` | Which reverse proxies may tell Tagarr the real client address (`X-Forwarded-For`). Default: private and loopback addresses, which covers a proxy on your LAN or Docker network. `all` trusts any, `off` none, or give addresses/CIDRs. |
 | `TAGARR_VERSION` | Pin a release (`v1.0.0`) or a minor series (`1.0`, which still gets bug fixes) instead of `latest`. |
 
 And in **Settings** in the app:

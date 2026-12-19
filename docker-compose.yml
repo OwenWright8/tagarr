@@ -28,6 +28,7 @@ services:
     environment:
       # "off" stops the app from checking GitHub for new releases.
       UPDATE_CHECK: ${UPDATE_CHECK:-on}
+      TRUST_PROXY: ${TRUST_PROXY:-}
       TZ: ${TZ:-UTC}
     volumes:
       - tagarr-data:/data

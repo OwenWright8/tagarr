@@ -557,9 +557,11 @@ export class Engine {
         add.length ? `+${add.map((p) => p.name).join(", +")}` : "",
         remove.length ? `−${remove.map((p) => p.name).join(", −")}` : "",
       ].filter(Boolean);
-      const what = ok === 1 ? (this.item(itemIds.find((id) => !failed.some((f) => f.id === id))!)?.name ?? "1 item") : `${ok} items`;
+      // With one success, name the item that worked (not just the first asked for).
+      const only = ok === 1 ? itemIds.find((id) => !failed.some((f) => f.id === id)) : undefined;
+      const what = only ? (this.item(only)?.name ?? "1 item") : `${ok} items`;
       logActivity(this.db, remove.length && !add.length ? "untagged" : "tagged", `${what}: ${parts.join(" ")}`, {
-        itemId: ok === 1 ? itemIds[0] : null,
+        itemId: only ?? null,
       });
     }
     for (const f of failed) {

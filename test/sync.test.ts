@@ -466,3 +466,82 @@ test("people whose Jellyfin account still sees everything are pointed at Access"
   reminders = (await api("GET", "/api/access/reminders")).json;
   assert.deepEqual(reminders, []);
 });
+
+test("untagged titles can be sorted straight into a season, and only real leavers get their tags rewritten", async () => {
+  const local = (d: Date) => {
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  const day = 86_400_000;
+  const season = await api("POST", "/api/seasons", {
+    name: "Sorting",
+    start: local(new Date(Date.now() + 20 * day)),
+    end: local(new Date(Date.now() + 30 * day)),
+    yearly: false,
+  });
+  const id = season.json.id;
+  const untagged = (await api("GET", "/api/items?filter=untagged&limit=500")).json;
+  assert.ok(untagged.total > 0);
+  const first = untagged.items[0].id as string;
+
+  // One title, the way the Library's calendar button and the Seasonal page's sorter do it.
+  const added = await api("POST", `/api/seasons/${id}/items`, { add: [first] });
+  assert.deepEqual([added.status, added.json.added], [200, 1]);
+  const after = (await api("GET", "/api/items?filter=untagged&limit=500")).json;
+  assert.equal(after.total, untagged.total - 1);
+  assert.ok(!after.items.some((i: { id: string }) => i.id === first));
+
+  // The detail view reads one title, seasons included.
+  const one = await api("GET", `/api/items/${first}`);
+  assert.deepEqual(one.json.seasons.map((s: { name: string }) => s.name), ["Sorting"]);
+  assert.equal((await api("GET", "/api/items/not-a-real-id")).status, 404);
+
+  // Removing a title that was never in the season changes nothing about it.
+  const tagged = (await api("GET", "/api/items?filter=shared&limit=1")).json.items[0].id as string;
+  const tagsBefore = [...mock.items.get(tagged)!.Tags];
+  const removed = await api("POST", `/api/seasons/${id}/items`, { remove: [tagged] });
+  assert.equal(removed.json.removed, 0);
+  assert.equal(db().prepare("SELECT count(*) AS n FROM season_releases WHERE item_id = ?").get(tagged)!.n, 0);
+  assert.deepEqual(mock.items.get(tagged)!.Tags, tagsBefore);
+
+  // Taking the real one out puts it back among the untagged.
+  assert.equal((await api("POST", `/api/seasons/${id}/items`, { remove: [first] })).json.removed, 1);
+  assert.equal((await api("GET", "/api/items?filter=untagged&limit=500")).json.total, untagged.total);
+  assert.equal((await api("POST", `/api/seasons/${id}/items`, {})).status, 400);
+  await api("DELETE", `/api/seasons/${id}`);
+});
+
+test("hardening: no text/plain posts, safe headers, saved keys stay with their address", async () => {
+  const plain = await app.inject({ method: "POST", url: "/api/sync", headers: { cookie, "content-type": "text/plain" }, payload: "x" });
+  assert.equal(plain.statusCode, 415);
+  // Webhooks still take any body.
+  const secret = (await api("GET", "/api/settings")).json.webhookPath as string;
+  const hook = await app.inject({ method: "POST", url: secret, headers: { "content-type": "text/plain" }, payload: "hello" });
+  assert.equal(hook.statusCode, 200);
+
+  const res = await app.inject({ method: "GET", url: "/api/health" });
+  assert.equal(res.headers["x-frame-options"], "DENY");
+  assert.equal(res.headers["x-content-type-options"], "nosniff");
+  assert.equal(res.headers["referrer-policy"], "no-referrer");
+  assert.match(String(res.headers["content-security-policy"]), /frame-ancestors 'none'/);
+
+  // The saved Jellyfin key isn't sent to some other address to "test" it.
+  const seen: string[] = [];
+  const { createServer } = await import("node:http");
+  const spy = createServer((req, reply) => {
+    seen.push(String(req.headers.authorization ?? ""));
+    reply.writeHead(500).end();
+  });
+  await new Promise<void>((r) => spy.listen(0, "127.0.0.1", r));
+  const port = (spy.address() as { port: number }).port;
+  const probe = await api("POST", "/api/test/jellyfin", { url: `http://127.0.0.1:${port}` });
+  spy.close();
+  assert.equal(probe.status, 400);
+  assert.deepEqual(seen, []);
+  // The saved address still tests with the saved key.
+  assert.equal((await api("POST", "/api/test/jellyfin", { url: mock.jellyfinUrl + "/" })).status, 200);
+
+  // A user id can't steer the request somewhere else in Jellyfin's API.
+  assert.equal((await api("POST", `/api/access/${encodeURIComponent("../System/Restart")}`, { allowedTags: [] })).status, 400);
+  assert.equal((await api("GET", "/api/items?filter=person:abc")).json.total, 0);
+});

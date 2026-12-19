@@ -334,11 +334,11 @@ export class Jellyfin {
   }
 
   async getUser(userId: string): Promise<JellyfinUser> {
-    return this.request("GET", `/Users/${userId}`);
+    return this.request("GET", `/Users/${encodeURIComponent(userId)}`);
   }
 
   async setPolicy(userId: string, policy: JellyfinPolicy) {
-    await this.request("POST", `/Users/${userId}/Policy`, policy);
+    await this.request("POST", `/Users/${encodeURIComponent(userId)}/Policy`, policy);
   }
 
   async image(itemId: string, maxHeight: number): Promise<Response> {

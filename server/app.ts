@@ -47,7 +47,16 @@ export interface AppOptions {
   updateApiBase?: string;
   webRoot?: string;
   logger?: boolean;
+  /**
+   * Which proxies may set X-Forwarded-For/-Proto (Fastify's trustProxy).
+   * Defaults to private and loopback addresses, so a reverse proxy on the
+   * LAN or a Docker network works, but a client on the internet can't fake
+   * its address to dodge the sign-in limit.
+   */
+  trustProxy?: boolean | string | number;
 }
+
+export const DEFAULT_TRUST_PROXY = "loopback, linklocal, uniquelocal";
 
 export const PERSON_COLORS = ["#7c5cbf", "#d9677e", "#3f8f84", "#d08a3a", "#4f7cc0", "#8a9a3b", "#b4589f", "#5c6b7a"];
 
@@ -60,8 +69,23 @@ export async function buildApp(opts: AppOptions): Promise<{ app: FastifyInstance
   // Generated once, kept in the database: the webhook needs a secret URL.
   if (!getSettings(db).webhookSecret) saveSettings(db, { webhookSecret: randomSecret() });
 
-  const app = Fastify({ logger: opts.logger ?? false, trustProxy: true, bodyLimit: 1024 * 1024 });
+  const app = Fastify({ logger: opts.logger ?? false, trustProxy: (opts.trustProxy ?? DEFAULT_TRUST_PROXY) as string, bodyLimit: 1024 * 1024 });
   await app.register(cookie);
+
+  // Only JSON (and raw cover images) are accepted, so a cross-site form can't
+  // post here: drop Fastify's built-in text/plain parser, which a plain HTML
+  // form can send without a CORS preflight. The catch-all below answers 415.
+  app.removeContentTypeParser("text/plain");
+
+  // Hardening headers for every response. frame-ancestors/X-Frame-Options stop
+  // the UI being framed (clickjacking); no-referrer keeps the webhook secret
+  // and other URLs out of Referer headers sent to other sites.
+  app.addHook("onSend", async (_req, reply) => {
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("X-Frame-Options", "DENY");
+    reply.header("Referrer-Policy", "no-referrer");
+    reply.header("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'");
+  });
 
   const isAuthed = (req: FastifyRequest) => validSession(db, req.cookies[SESSION_COOKIE]);
   const setSessionCookie = (req: FastifyRequest, reply: FastifyReply) => {
@@ -312,6 +336,7 @@ export async function buildApp(opts: AppOptions): Promise<{ app: FastifyInstance
     else if (filter === "seasonal") where.push(seasonal);
     else if (filter === "shared") where.push(`${assignedCount} > 1`);
     else if (filter === "suggested") where.push("EXISTS (SELECT 1 FROM suggestions s WHERE s.item_id = i.id AND s.dismissed = 0)");
+    else if (/^(person|only):/.test(filter) && !/^(person|only):\d+$/.test(filter)) where.push("0");
     else if (filter.startsWith("person:")) {
       where.push("EXISTS (SELECT 1 FROM assignments a WHERE a.item_id = i.id AND a.person_id = ?)");
       args.push(Number(filter.slice(7)));
@@ -364,6 +389,14 @@ export async function buildApp(opts: AppOptions): Promise<{ app: FastifyInstance
       };
     });
   }
+
+  // One title, as the list shows it (the Library's detail view keeps it fresh
+  // even after a change moves it out of the filter it was opened from).
+  app.get<{ Params: { id: string } }>("/api/items/:id", async (req, reply) => {
+    const row = db.prepare("SELECT * FROM items WHERE id = ?").get(req.params.id) as unknown as ItemRow | undefined;
+    if (!row) return reply.code(404).send({ error: "Not in the library" });
+    return decorateItems([row])[0];
+  });
 
   app.get<{ Params: { id: string } }>("/api/items/:id/image", async (req, reply) => {
     const jf = engine.jellyfin();
@@ -658,16 +691,21 @@ export async function buildApp(opts: AppOptions): Promise<{ app: FastifyInstance
     if (!row) return reply.code(404).send({ error: "No such season" });
     const add = arrayOf(req.body?.add, "string").slice(0, 5000);
     const remove = arrayOf(req.body?.remove, "string").slice(0, 5000);
+    if (!add.length && !remove.length) return reply.code(400).send({ error: "Nothing to change" });
     let added = 0;
+    const removed: string[] = [];
     tx(db, () => {
       const ins = addSeasonItem();
       for (const id of add) added += Number(ins.run(row.id, id).changes);
       const del = db.prepare("DELETE FROM season_items WHERE season_id = ? AND item_id = ?");
-      for (const id of remove) del.run(row.id, id);
+      for (const id of remove) if (del.run(row.id, id).changes) removed.push(id);
     });
     if (added) logActivity(db, "season", `Added ${plural(added, "title")} to ${row.name}`);
-    await afterSeasonChange(remove, "season changed");
-    return { ok: true, added };
+    if (removed.length) logActivity(db, "season", `Took ${plural(removed.length, "title")} out of ${row.name}`);
+    // Only titles that really left the season get their usual tags back; an id
+    // that was never in it is no reason to rewrite its tags.
+    await afterSeasonChange(removed, "season changed");
+    return { ok: true, added, removed: removed.length };
   });
 
   // The season's cover, used as its collection's poster. Uploaded as the raw
@@ -899,8 +937,10 @@ export async function buildApp(opts: AppOptions): Promise<{ app: FastifyInstance
   app.post<{ Body: { url?: string; apiKey?: string } }>("/api/test/jellyfin", async (req, reply) => {
     const s = getSettings(db);
     const url = String(req.body?.url ?? s.jellyfinUrl).trim();
-    const key = String(req.body?.apiKey || s.jellyfinApiKey);
+    // The saved key only goes to the saved address: testing a new address needs its key.
+    const key = String(req.body?.apiKey || (sameUrl(url, s.jellyfinUrl) ? s.jellyfinApiKey : ""));
     if (!url || !key) return reply.code(400).send({ error: "Enter the address and an API key" });
+    if (!/^https?:\/\/[^\s]+$/i.test(url)) return reply.code(400).send({ error: "The address must start with http:// or https://" });
     try {
       const jf = new Jellyfin(url, key);
       const info = await jf.info();
@@ -921,8 +961,9 @@ export async function buildApp(opts: AppOptions): Promise<{ app: FastifyInstance
   app.post<{ Body: { url?: string; apiKey?: string } }>("/api/test/seerr", async (req, reply) => {
     const s = getSettings(db);
     const url = String(req.body?.url ?? s.seerrUrl).trim();
-    const key = String(req.body?.apiKey || s.seerrApiKey);
+    const key = String(req.body?.apiKey || (sameUrl(url, s.seerrUrl) ? s.seerrApiKey : ""));
     if (!url || !key) return reply.code(400).send({ error: "Enter the address and an API key" });
+    if (!/^https?:\/\/[^\s]+$/i.test(url)) return reply.code(400).send({ error: "The address must start with http:// or https://" });
     try {
       const res = await new Seerr(url, key).test();
       return { ok: true, version: res.version, users: res.users };
@@ -1013,6 +1054,7 @@ export async function buildApp(opts: AppOptions): Promise<{ app: FastifyInstance
   app.post<{ Params: { userId: string }; Body: { allowedTags?: string[] } }>("/api/access/:userId", async (req, reply) => {
     const jf = engine.jellyfin();
     if (!jf) return reply.code(400).send({ error: "Jellyfin isn't connected" });
+    if (!/^[A-Za-z0-9-]{1,64}$/.test(req.params.userId)) return reply.code(400).send({ error: "That isn't a Jellyfin user id" });
     const allowed = arrayOf(req.body?.allowedTags, "string").map((t) => t.trim()).filter(Boolean);
     try {
       const user = await jf.getUser(req.params.userId);
@@ -1033,10 +1075,24 @@ export async function buildApp(opts: AppOptions): Promise<{ app: FastifyInstance
 
   const webRoot = opts.webRoot;
   if (webRoot && fs.existsSync(path.join(webRoot, "index.html"))) {
-    await app.register(fastifyStatic, { root: webRoot, wildcard: false, maxAge: "1h" });
+    // index.html must be revalidated every time: it names the current build's
+    // hashed bundles, and a stale copy after an update points at files that
+    // are gone (a blank page). sendFile's own maxAge would override a header
+    // set before it, so set it here, where it wins. Hashed assets never change.
+    await app.register(fastifyStatic, {
+      root: webRoot,
+      wildcard: false,
+      cacheControl: false,
+      setHeaders: (res, file) => {
+        const name = path.basename(file);
+        if (name === "index.html") res.setHeader("Cache-Control", "no-cache");
+        else if (file.includes(`${path.sep}assets${path.sep}`)) res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        else res.setHeader("Cache-Control", "public, max-age=3600");
+      },
+    });
     app.setNotFoundHandler((req, reply) => {
       if (req.url.startsWith("/api/")) return reply.code(404).send({ error: "Not found" });
-      return reply.header("Cache-Control", "no-cache").sendFile("index.html");
+      return reply.sendFile("index.html");
     });
   }
 
@@ -1074,6 +1130,12 @@ function imageType(b: Buffer): string | null {
   if (b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
   if (b.length > 12 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return "image/webp";
   return null;
+}
+
+/** Two service addresses are the same, ignoring case and trailing slashes. */
+function sameUrl(a: string, b: string) {
+  const norm = (u: string) => u.trim().replace(/\/+$/, "").toLowerCase();
+  return !!b && norm(a) === norm(b);
 }
 
 function plural(n: number, word: string) {

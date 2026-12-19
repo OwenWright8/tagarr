@@ -16,7 +16,13 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  // A proxy in front can answer with an HTML error page: don't fail on parsing it.
+  let data: { error?: string } | null = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    if (res.ok) throw new ApiError(res.status, "The server sent something that isn't JSON");
+  }
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith("/login") && !path.startsWith("/account")) {
       window.dispatchEvent(new Event("tagarr:signed-out"));
