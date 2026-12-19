@@ -1,14 +1,35 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarRange, Check, Film, ImagePlus, Library as LibraryIcon, Pencil, Plus, Search, Trash2, X } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CalendarRange, Check, CheckSquare, CircleDashed, Film, ImagePlus, Library as LibraryIcon, Pencil, Plus, Search, Square, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import { ApiError, api, get, type Item, type Person, type Season, type SeasonDetail } from "@/lib/api";
 import { PageHeader } from "@/components/Layout";
 import { Avatar, AvatarStack, Poster, usePeople } from "@/components/people";
-import { Badge, Button, Card, EmptyState, Field, Input, Modal, PageSpinner, Spinner, Switch, cn } from "@/components/ui";
+import { Badge, Button, Card, EmptyState, Field, Input, Modal, PageSpinner, Segmented, Spinner, Switch, cn } from "@/components/ui";
 
 export function useSeasons() {
   return useQuery({ queryKey: ["seasons"], queryFn: () => get<Season[]>("/seasons"), refetchInterval: 60_000 });
+}
+
+/**
+ * Puts titles into a season or takes them out, without sending its whole list.
+ * Used from the Library (one title or a selection) and the untagged sorter.
+ */
+export function useSeasonItems() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ seasonId, add, remove }: { seasonId: number; seasonName?: string; add?: string[]; remove?: string[] }) =>
+      api<{ added: number; removed: number }>("POST", `/seasons/${seasonId}/items`, { add, remove }),
+    onSuccess: (res, vars) => {
+      const name = vars.seasonName ?? "the season";
+      if (res.added) toast.success(`Added ${res.added} title${res.added === 1 ? "" : "s"} to ${name}`);
+      else if (res.removed) toast.success(`Took ${res.removed} title${res.removed === 1 ? "" : "s"} out of ${name}`);
+      else toast(`Already ${vars.add?.length ? "in" : "out of"} ${name}`);
+      for (const key of ["items", "overview", "seasons", "season", "season-search", "untagged-sort", "suggestions"]) qc.invalidateQueries({ queryKey: [key] });
+    },
+    onError: (err) => toast.error(err.message),
+  });
 }
 
 /** "2026-10-01T00:00" as the wall-clock time it names (the server's time zone). */
@@ -50,6 +71,14 @@ export default function SeasonalPage() {
   const people = usePeople();
   const [editing, setEditing] = useState<number | "new" | null>(null);
   const [deleting, setDeleting] = useState<Season | null>(null);
+  const [params, setParams] = useSearchParams();
+  const sorting = params.get("untagged") === "1";
+  const setSorting = (on: boolean) => {
+    const next = new URLSearchParams(params);
+    if (on) next.set("untagged", "1");
+    else next.delete("untagged");
+    setParams(next, { replace: true });
+  };
 
   if (!seasons.data || !people.data) return <PageSpinner />;
   const byId = new Map(people.data.map((p) => [p.id, p]));
@@ -61,9 +90,15 @@ export default function SeasonalPage() {
         description="Titles that only show at a certain time of year, like Halloween movies in October. In season they're tagged for the people you pick; the rest of the year they carry nobody's tag, so nobody with a tag rule sees them."
         actions={
           seasons.data.length > 0 && (
-            <Button size="sm" onClick={() => setEditing("new")}>
-              <Plus className="h-4 w-4" /> New season
-            </Button>
+            <>
+              <Button variant={sorting ? "secondary" : "outline"} size="sm" onClick={() => setSorting(!sorting)} aria-pressed={sorting}>
+                {sorting ? <X className="h-4 w-4" /> : <CircleDashed className="h-4 w-4" />}
+                {sorting ? "Hide untagged" : "Show untagged"}
+              </Button>
+              <Button size="sm" onClick={() => setEditing("new")}>
+                <Plus className="h-4 w-4" /> New season
+              </Button>
+            </>
           )
         }
       />
@@ -82,6 +117,7 @@ export default function SeasonalPage() {
         </EmptyState>
       ) : (
         <div className="space-y-3">
+          {sorting && <UntaggedSorter seasons={seasons.data} onClose={() => setSorting(false)} />}
           {seasons.data.map((s) => {
             const who = s.people.map((id) => byId.get(id)).filter((p): p is Person => !!p);
             return (
@@ -460,15 +496,21 @@ function CoverPicker({ preview, onPick, onRemove }: { preview: string | null; on
 function TitlePicker({ picked, onToggle }: { picked: Map<string, PickedItem>; onToggle: (item: PickedItem) => void }) {
   const [q, setQ] = useState("");
   const [debounced, setDebounced] = useState("");
+  const [scope, setScope] = useState<"all" | "untagged">("all");
   useEffect(() => {
     const t = setTimeout(() => setDebounced(q.trim()), 250);
     return () => clearTimeout(t);
   }, [q]);
+  const untagged = scope === "untagged";
   const results = useQuery({
-    queryKey: ["season-search", debounced],
-    queryFn: () => get<{ items: Item[] }>(`/items?${new URLSearchParams({ q: debounced, sort: "name", limit: "30" })}`),
-    enabled: debounced.length > 0,
+    queryKey: ["season-search", debounced, scope],
+    queryFn: () =>
+      get<{ total: number; items: Item[] }>(
+        `/items?${new URLSearchParams({ q: debounced, sort: "name", limit: untagged ? "200" : "30", ...(untagged ? { filter: "untagged" } : {}) })}`,
+      ),
+    enabled: debounced.length > 0 || untagged,
   });
+  const showResults = !!debounced || untagged;
   const list = [...picked.values()].sort((a, b) => a.name.localeCompare(b.name));
 
   return (
@@ -477,18 +519,42 @@ function TitlePicker({ picked, onToggle }: { picked: Map<string, PickedItem>; on
         <span className="text-sm font-medium">Titles</span>
         <span className="text-xs text-muted-foreground">{picked.size} picked</span>
       </div>
-      <div className="relative">
-        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-        <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search your library to add titles" className="pl-9" type="search" />
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <div className="relative flex-1">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder={untagged ? "Search untagged titles" : "Search your library to add titles"}
+            className="pl-9"
+            type="search"
+          />
+        </div>
+        <Segmented
+          value={scope}
+          onChange={setScope}
+          options={[
+            { value: "all", label: "Everything" },
+            { value: "untagged", label: "Untagged" },
+          ]}
+        />
       </div>
-      {debounced && (
-        <div className="mt-2 max-h-56 divide-y overflow-y-auto rounded-xl border">
+      {untagged && results.data && (
+        <p className="mt-1.5 text-xs text-muted-foreground">
+          {results.data.total} untagged title{results.data.total === 1 ? "" : "s"}
+          {results.data.total > results.data.items.length && `, showing the first ${results.data.items.length}: search to narrow it down`}
+        </p>
+      )}
+      {showResults && (
+        <div className="mt-2 max-h-72 divide-y overflow-y-auto rounded-xl border">
           {results.isLoading ? (
             <div className="flex justify-center py-4">
               <Spinner />
             </div>
           ) : !results.data?.items.length ? (
-            <p className="px-3 py-4 text-center text-sm text-muted-foreground">No titles match “{debounced}”.</p>
+            <p className="px-3 py-4 text-center text-sm text-muted-foreground">
+              {debounced ? `No ${untagged ? "untagged " : ""}titles match “${debounced}”.` : "Nothing is untagged."}
+            </p>
           ) : (
             results.data.items.map((i) => {
               const on = picked.has(i.id);
@@ -529,7 +595,9 @@ function TitlePicker({ picked, onToggle }: { picked: Map<string, PickedItem>; on
           ))}
         </div>
       ) : (
-        <p className="mt-2 text-xs text-muted-foreground">You can also select titles in the Library and add them to a season from there.</p>
+        <p className="mt-2 text-xs text-muted-foreground">
+          Pick “Untagged” to browse everything that belongs to nobody yet. You can also add titles to a season from the Library.
+        </p>
       )}
     </div>
   );
@@ -573,5 +641,170 @@ function DeleteSeason({ season, onClose }: { season: Season; onClose: () => void
         <span />
       )}
     </Modal>
+  );
+}
+
+const SORT_PAGE = 60;
+
+/**
+ * Every untagged title, each with a button per season, so titles that belong
+ * to nobody can be sorted into seasons in one click (or a selection at once).
+ * Sorted titles leave the list: a seasonal title isn't untagged.
+ */
+function UntaggedSorter({ seasons, onClose }: { seasons: Season[]; onClose: () => void }) {
+  const [q, setQ] = useState("");
+  const [debounced, setDebounced] = useState("");
+  const [type, setType] = useState<"all" | "Movie" | "Series">("all");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const move = useSeasonItems();
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(q.trim()), 250);
+    return () => clearTimeout(t);
+  }, [q]);
+  useEffect(() => {
+    setSelected(new Set());
+  }, [debounced, type]);
+
+  const query = useInfiniteQuery({
+    queryKey: ["untagged-sort", debounced, type],
+    queryFn: ({ pageParam }) =>
+      get<{ total: number; items: Item[] }>(
+        `/items?${new URLSearchParams({ filter: "untagged", q: debounced, type: type === "all" ? "" : type, sort: "name", offset: String(pageParam), limit: String(SORT_PAGE) })}`,
+      ),
+    initialPageParam: 0,
+    getNextPageParam: (last, pages) => {
+      const loaded = pages.reduce((n, p) => n + p.items.length, 0);
+      return loaded < last.total ? loaded : undefined;
+    },
+  });
+  const items = useMemo(() => query.data?.pages.flatMap((p) => p.items) ?? [], [query.data]);
+  const total = query.data?.pages[0]?.total ?? 0;
+
+  const addTo = (season: Season, ids: string[]) =>
+    move.mutate({ seasonId: season.id, seasonName: season.name, add: ids }, { onSuccess: () => setSelected(new Set()) });
+  const toggle = (id: string) =>
+    setSelected((s) => {
+      const next = new Set(s);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const allSelected = items.length > 0 && items.every((i) => selected.has(i.id));
+
+  return (
+    <Card className="overflow-hidden">
+      <div className="flex items-start justify-between gap-3 p-4 pb-3 sm:p-5 sm:pb-3">
+        <div className="min-w-0">
+          <h2 className="flex items-center gap-2 text-base font-semibold">
+            <CircleDashed className="h-4 w-4 text-primary" /> Untagged titles
+            {query.data && <span className="text-sm font-normal tabular-nums text-muted-foreground">{total}</span>}
+          </h2>
+          <p className="mt-0.5 text-sm text-muted-foreground">Titles that belong to nobody yet. Click a season to put a title in it, or select several.</p>
+        </div>
+        <Button variant="ghost" size="icon" onClick={onClose} aria-label="Hide untagged titles">
+          <X className="h-4 w-4" />
+        </Button>
+      </div>
+      <div className="flex flex-col gap-2 px-4 pb-3 sm:flex-row sm:items-center sm:px-5">
+        <div className="relative flex-1">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search untagged titles" className="pl-9" type="search" />
+        </div>
+        <Segmented
+          value={type}
+          onChange={setType}
+          options={[
+            { value: "all", label: "All" },
+            { value: "Movie", label: "Movies" },
+            { value: "Series", label: "Shows" },
+          ]}
+        />
+      </div>
+
+      {selected.size > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 border-y bg-primary-soft/40 px-4 py-2 sm:px-5">
+          <span className="mr-1 text-[13px] font-semibold">{selected.size} selected</span>
+          {seasons.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => addTo(s, [...selected])}
+              disabled={move.isPending}
+              className="inline-flex items-center gap-1 rounded-full border bg-card px-2.5 py-1 text-[12px] font-medium hover:border-primary hover:text-primary disabled:opacity-50"
+            >
+              <Plus className="h-3 w-3" /> {s.name}
+            </button>
+          ))}
+          <button type="button" onClick={() => setSelected(new Set())} className="ml-auto text-[13px] text-muted-foreground hover:text-foreground">
+            Clear
+          </button>
+        </div>
+      )}
+
+      {query.isLoading ? (
+        <div className="flex justify-center py-8">
+          <Spinner />
+        </div>
+      ) : items.length === 0 ? (
+        <p className="border-t px-4 py-8 text-center text-sm text-muted-foreground">
+          {debounced ? `No untagged titles match “${debounced}”.` : "Nothing is untagged. Every title belongs to someone or a season."}
+        </p>
+      ) : (
+        <>
+          <div className="flex items-center justify-between border-t px-4 py-1.5 text-[12px] text-muted-foreground sm:px-5">
+            <button
+              type="button"
+              className="inline-flex items-center gap-1.5 font-medium hover:text-foreground"
+              onClick={() => setSelected(allSelected ? new Set() : new Set(items.map((i) => i.id)))}
+            >
+              {allSelected ? <CheckSquare className="h-4 w-4 text-primary" /> : <Square className="h-4 w-4" />}
+              {allSelected ? "Deselect all" : `Select all${items.length < total ? ` ${items.length} loaded` : ""}`}
+            </button>
+          </div>
+          <div className="max-h-[32rem] divide-y overflow-y-auto border-t">
+            {items.map((i) => {
+              const on = selected.has(i.id);
+              return (
+                <div key={i.id} className={cn("flex flex-col gap-2 px-4 py-2 sm:flex-row sm:items-center sm:px-5", on && "bg-primary-soft/40")}>
+                  <button type="button" onClick={() => toggle(i.id)} className="flex min-w-0 flex-1 items-center gap-3 text-left" aria-pressed={on}>
+                    {on ? <CheckSquare className="h-4 w-4 shrink-0 text-primary" /> : <Square className="h-4 w-4 shrink-0 text-muted-foreground" />}
+                    <Poster itemId={i.id} hasImage={i.hasImage} name="" type={i.type} className="h-12 w-8 shrink-0 rounded" />
+                    <span className="min-w-0">
+                      <span className="block truncate text-sm font-medium">{i.name}</span>
+                      <span className="block text-xs text-muted-foreground">
+                        {i.year ?? "—"} · {i.type === "Series" ? "Show" : "Movie"}
+                        {i.requestedBy.length > 0 && <> · requested by {i.requestedBy.join(", ")}</>}
+                      </span>
+                    </span>
+                  </button>
+                  <div className="flex flex-wrap gap-1 pl-7 sm:justify-end sm:pl-0">
+                    {seasons.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => addTo(s, [i.id])}
+                        disabled={move.isPending}
+                        title={`Add ${i.name} to ${s.name}`}
+                        className="inline-flex max-w-[10rem] items-center gap-1 rounded-full border px-2 py-0.5 text-[12px] font-medium text-muted-foreground hover:border-primary hover:text-primary disabled:opacity-50"
+                      >
+                        <Plus className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{s.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+            {query.hasNextPage && (
+              <div className="flex justify-center py-3">
+                <Button variant="outline" size="sm" onClick={() => query.fetchNextPage()} loading={query.isFetchingNextPage}>
+                  Load more
+                </Button>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </Card>
   );
 }

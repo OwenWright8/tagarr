@@ -118,7 +118,12 @@ export function Layout({ onSignOut }: { onSignOut: () => void }) {
   const overview = useOverview();
   const location = useLocation();
   const counts = { suggestions: overview.data?.totals.suggestions ?? 0 };
-  useEffect(() => window.scrollTo(0, 0), [location.pathname]);
+  // Braces matter: newer Chromium returns a Promise from scrollTo, and an
+  // effect that returns anything but a function crashes React on the next
+  // route change (a blank page).
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [location.pathname]);
 
   return (
     <div className="min-h-screen">

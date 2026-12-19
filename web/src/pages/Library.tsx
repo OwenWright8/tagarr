@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { CalendarRange, Check, CheckSquare, CircleDashed, LayoutGrid, List, Minus, Plus, Search, Sparkles, Square, Tags, X } from "lucide-react";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CalendarPlus, CalendarRange, Check, CheckSquare, CircleDashed, LayoutGrid, List, Minus, Plus, Search, Sparkles, Square, Tags, X } from "lucide-react";
 import { toast } from "sonner";
 import { api, get, type Item, type Person } from "@/lib/api";
 import { PageHeader, useOverview } from "@/components/Layout";
 import { Avatar, Poster, usePeople } from "@/components/people";
 import { Badge, Button, EmptyState, Input, Modal, PageSpinner, Segmented, Select, cn } from "@/components/ui";
-import { formatWall, useSeasons } from "@/pages/Seasonal";
+import { formatWall, useSeasonItems, useSeasons } from "@/pages/Seasonal";
 
 const PAGE = 120;
 
@@ -85,7 +85,15 @@ export default function LibraryPage() {
   const items = useMemo(() => query.data?.pages.flatMap((p) => p.items) ?? [], [query.data]);
   const total = query.data?.pages[0]?.total ?? 0;
   const byId = useMemo(() => new Map((people.data ?? []).map((p) => [p.id, p])), [people.data]);
-  const current = open ? (items.find((i) => i.id === open.id) ?? open) : null;
+  // The open title, fresh from the server: a change can move it out of the
+  // list it was opened from (tagging it on the Untagged filter, say).
+  const listed = open ? items.find((i) => i.id === open.id) : undefined;
+  const detail = useQuery({
+    queryKey: ["items", "one", open?.id],
+    queryFn: () => get<Item>(`/items/${encodeURIComponent(open!.id)}`),
+    enabled: !!open && !listed,
+  });
+  const current = open ? (listed ?? detail.data ?? open) : null;
 
   const toggle = (item: Item, person: Person) => {
     const has = item.people.some((p) => p.id === person.id);
@@ -133,7 +141,11 @@ export default function LibraryPage() {
     <div className="animate-fade-in">
       <PageHeader
         title="Library"
-        description="Click a person's face under a title to tag or untag it for them. Select several to tag in bulk."
+        description={
+          filter === "untagged"
+            ? "Click a person's face to tag a title for them, or the calendar to put it in a season. Select several to sort them in bulk."
+            : "Click a person's face under a title to tag or untag it for them. Select several to tag in bulk."
+        }
         actions={
           <>
             <Link to="/seasonal" className="lg:hidden">
@@ -288,8 +300,52 @@ function SeasonPill({ item, size = "sm" }: { item: Item; size?: "sm" | "md" }) {
   );
 }
 
+/**
+ * A calendar button on an untagged title that puts it straight into a season.
+ * A native select under the icon, so it works the same with a mouse, a
+ * keyboard and on a phone.
+ */
+function SeasonQuickAdd({ item, size = "sm" }: { item: Item; size?: "sm" | "md" }) {
+  const seasons = useSeasons();
+  const move = useSeasonItems();
+  if (!seasons.data?.length) return null;
+  return (
+    <label
+      onClick={(e) => e.stopPropagation()}
+      title="Add to a season"
+      className={cn(
+        "relative inline-flex cursor-pointer items-center justify-center rounded-full border border-dashed text-muted-foreground opacity-60 transition-all focus-within:opacity-100 focus-within:ring-2 focus-within:ring-primary/50 hover:opacity-100 hover:text-primary",
+        size === "sm" ? "h-6 w-6" : "h-8 w-8",
+        move.isPending && "animate-pulse",
+      )}
+    >
+      <CalendarPlus className={size === "sm" ? "h-3 w-3" : "h-3.5 w-3.5"} />
+      <select
+        value=""
+        disabled={move.isPending}
+        aria-label={`Add ${item.name} to a season`}
+        className="absolute inset-0 cursor-pointer opacity-0"
+        onChange={(e) => {
+          const season = seasons.data?.find((s) => s.id === Number(e.target.value));
+          if (season) move.mutate({ seasonId: season.id, seasonName: season.name, add: [item.id] });
+        }}
+      >
+        <option value="" disabled>
+          Add to season…
+        </option>
+        {seasons.data.map((s) => (
+          <option key={s.id} value={s.id}>
+            {s.name}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 function PersonToggles({ item, people, onToggle, size = "sm" }: { item: Item; people: Person[]; onToggle: (p: Person) => void; size?: "sm" | "md" }) {
   if (item.seasons.length) return <SeasonPill item={item} size={size} />;
+  const untagged = item.people.length === 0;
   return (
     <div className="flex flex-wrap gap-1">
       {people.map((p) => {
@@ -317,6 +373,7 @@ function PersonToggles({ item, people, onToggle, size = "sm" }: { item: Item; pe
           </button>
         );
       })}
+      {untagged && <SeasonQuickAdd item={item} size={size} />}
     </div>
   );
 }
@@ -451,6 +508,7 @@ function ItemModal({ item, people, onClose, onToggle }: { item: Item; people: Pe
               })}
             </div>
           </div>
+          <ItemSeasons item={item} />
           {item.requestedBy.length > 0 && (
             <p className="text-sm text-muted-foreground">
               Requested in Seerr by <span className="font-medium text-foreground">{item.requestedBy.join(", ")}</span>
@@ -501,24 +559,51 @@ function SeasonNote({ item, people }: { item: Item; people: Person[] }) {
   );
 }
 
+/** Which seasons a title is in, with a click to put it in or take it out. */
+function ItemSeasons({ item }: { item: Item }) {
+  const seasons = useSeasons();
+  const move = useSeasonItems();
+  if (!seasons.data?.length) return null;
+  return (
+    <div>
+      <h3 className="mb-1.5 text-sm font-medium">Seasons</h3>
+      <div className="flex flex-wrap gap-1.5">
+        {seasons.data.map((s) => {
+          const on = item.seasons.some((x) => x.id === s.id);
+          return (
+            <button
+              key={s.id}
+              type="button"
+              aria-pressed={on}
+              disabled={move.isPending}
+              onClick={() => move.mutate({ seasonId: s.id, seasonName: s.name, ...(on ? { remove: [item.id] } : { add: [item.id] }) })}
+              title={on ? `Take it out of ${s.name}` : `Put it in ${s.name}`}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[13px] font-medium transition-colors disabled:opacity-60",
+                on ? "border-success/40 bg-success/10 text-success" : "text-muted-foreground hover:border-foreground/20 hover:text-foreground",
+              )}
+            >
+              {on ? <Check className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+              {s.name}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function AddToSeason({ ids, onDone }: { ids: string[]; onDone: () => void }) {
   const seasons = useSeasons();
-  const qc = useQueryClient();
-  const add = useMutation({
-    mutationFn: (seasonId: number) => api<{ added: number }>("POST", `/seasons/${seasonId}/items`, { add: ids }),
-    onSuccess: (res, seasonId) => {
-      const name = seasons.data?.find((s) => s.id === seasonId)?.name ?? "the season";
-      toast.success(`Added ${res.added} title${res.added === 1 ? "" : "s"} to ${name}`);
-      qc.invalidateQueries();
-      onDone();
-    },
-    onError: (err) => toast.error(err.message),
-  });
+  const add = useSeasonItems();
   if (!seasons.data?.length) return null;
   return (
     <Select
       value=""
-      onChange={(e) => e.target.value && add.mutate(Number(e.target.value))}
+      onChange={(e) => {
+        const season = seasons.data?.find((s) => s.id === Number(e.target.value));
+        if (season) add.mutate({ seasonId: season.id, seasonName: season.name, add: ids }, { onSuccess: onDone });
+      }}
       disabled={add.isPending}
       className="h-8 w-auto text-[13px]"
       aria-label="Add to a season"

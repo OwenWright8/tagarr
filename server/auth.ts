@@ -59,24 +59,44 @@ export function safeEqual(a: string, b: string): boolean {
   return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 
-/** Sign-in attempts per client address: 10 failures per 15 minutes. */
+/**
+ * Sign-in attempts: 10 failures per client address per 15 minutes, and 100
+ * across every address. The overall cap matters because a client address
+ * can be faked (X-Forwarded-For from a trusted network), and it keeps
+ * guessing slow even then. It never touches signed-in sessions.
+ */
 export class LoginLimiter {
   private failures = new Map<string, number[]>();
+  private all: number[] = [];
   private windowMs = 15 * 60_000;
   private max = 10;
+  private maxAll = 100;
+  private maxTracked = 10_000;
 
   blocked(ip: string): boolean {
-    return this.recent(ip).length >= this.max;
+    return this.recent(ip).length >= this.max || this.recentAll().length >= this.maxAll;
   }
 
   fail(ip: string) {
     const list = this.recent(ip);
     list.push(Date.now());
+    // Bounded memory: forget the oldest address once too many are tracked.
+    if (!this.failures.has(ip) && this.failures.size >= this.maxTracked) {
+      const oldest = this.failures.keys().next().value;
+      if (oldest !== undefined) this.failures.delete(oldest);
+    }
     this.failures.set(ip, list);
+    this.recentAll().push(Date.now());
   }
 
   reset(ip: string) {
     this.failures.delete(ip);
+  }
+
+  private recentAll(): number[] {
+    const cutoff = Date.now() - this.windowMs;
+    if (this.all.length && this.all[0] <= cutoff) this.all = this.all.filter((t) => t > cutoff);
+    return this.all;
   }
 
   private recent(ip: string): number[] {
